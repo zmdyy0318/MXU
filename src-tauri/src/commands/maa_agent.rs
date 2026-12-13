@@ -379,17 +379,30 @@ fn agent_spawn_hint_tag(error: &std::io::Error) -> Option<&'static str> {
     None
 }
 
-/// Agent stdout 关闭后，判断它是不是在运行中意外退出
-fn spawn_agent_exit_watcher(
-    app: tauri::AppHandle,
-    instance_id: String,
+/// 监视 Agent 退出所需的输出读取线程，待 Agent 登记到实例后才启动监视
+struct AgentExitWatch {
     agent_index: usize,
     pid: u32,
     stdout_reader: thread::JoinHandle<()>,
+    stderr_reader: Option<thread::JoinHandle<()>>,
     output_batcher: Arc<AgentOutputBatcher>,
-) {
+}
+
+/// Agent 输出关闭后，判断它是不是在运行中意外退出
+fn spawn_agent_exit_watcher(app: tauri::AppHandle, instance_id: String, watch: AgentExitWatch) {
+    let AgentExitWatch {
+        agent_index,
+        pid,
+        stdout_reader,
+        stderr_reader,
+        output_batcher,
+    } = watch;
     thread::spawn(move || {
         let _ = stdout_reader.join();
+        // 等 stderr 也读完，最后的诊断输出才能排在退出提示之前
+        if let Some(stderr_reader) = stderr_reader {
+            let _ = stderr_reader.join();
+        }
         // stdout 关闭到进程退出码可读之间可能有短暂间隔
         for _ in 0..20 {
             match check_unexpected_agent_exit(&app, &instance_id, pid) {
@@ -430,7 +443,7 @@ fn spawn_agent_exit_watcher(
     });
 }
 
-/// 返回 None 表示该 Agent 不在实例的 agent_children 中（已被 MXU 停止回收，或尚未登记），不报错；
+/// 返回 None 表示该 Agent 不在实例的 agent_children 中（已被 MXU 停止回收），不报错；
 /// Some(None) 表示进程尚未退出，Some(Some(status)) 表示意外退出。
 fn check_unexpected_agent_exit(
     app: &tauri::AppHandle,
@@ -471,7 +484,7 @@ async fn start_single_agent(
     controller: Controller,
     tasker: Tasker,
     pi_envs: Arc<HashMap<String, String>>,
-) -> Result<(AgentClient, std::process::Child), String> {
+) -> Result<(AgentClient, std::process::Child, Option<AgentExitWatch>), String> {
     info!(
         "[agent#{}] Starting agent: {}",
         agent_index, agent.child_exec
@@ -586,32 +599,31 @@ async fn start_single_agent(
         let log_file = ChildOutputLog::new(&format!("mxu-agent-{}-{}.log", agent_index, pid));
         let output_batcher = AgentOutputBatcher::new(app.clone(), instance_id.clone());
 
-        if let Some(stdout) = child.stdout.take() {
-            let stdout_reader = spawn_child_output_reader(
+        let stdout_reader = child.stdout.take().map(|stdout| {
+            spawn_child_output_reader(
                 stdout,
                 "stdout",
                 format!("agent#{}", agent_index),
                 log_file.clone(),
                 output_batcher.clone(),
-            );
-            spawn_agent_exit_watcher(
-                app.clone(),
-                instance_id.clone(),
-                agent_index,
-                pid,
-                stdout_reader,
-                output_batcher.clone(),
-            );
-        }
-        if let Some(stderr) = child.stderr.take() {
+            )
+        });
+        let stderr_reader = child.stderr.take().map(|stderr| {
             spawn_child_output_reader(
                 stderr,
                 "stderr",
                 format!("agent#{}", agent_index),
                 log_file.clone(),
                 output_batcher.clone(),
-            );
-        }
+            )
+        });
+        let exit_watch = stdout_reader.map(|stdout_reader| AgentExitWatch {
+            agent_index,
+            pid,
+            stdout_reader,
+            stderr_reader,
+            output_batcher: output_batcher.clone(),
+        });
 
         // Agent 连接沿用无限等待，不从 PI 读取额外的超时字段。
         if let Err(e) = client.set_timeout(-1) {
@@ -637,7 +649,7 @@ async fn start_single_agent(
             return Err(e.to_string());
         }
 
-        Ok((client, child))
+        Ok((client, child, exit_watch))
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -833,6 +845,7 @@ pub async fn start_tasks_impl(
             // 用于收集所有成功启动的 agent，失败时需要回滚清理
             let mut new_clients = Vec::new();
             let mut new_children = Vec::new();
+            let mut exit_watches = Vec::new();
 
             for (idx, config) in configs.iter().enumerate() {
                 let res_clone = resource.clone();
@@ -857,9 +870,10 @@ pub async fn start_tasks_impl(
                 )
                 .await
                 {
-                    Ok((client, child)) => {
+                    Ok((client, child, exit_watch)) => {
                         new_clients.push(client);
                         new_children.push(child);
+                        exit_watches.extend(exit_watch);
                     }
                     Err(e) => {
                         error!(
@@ -897,6 +911,11 @@ pub async fn start_tasks_impl(
             if !attached {
                 stop_agent_resources(new_clients, new_children);
                 return Err("INSTANCE_REPLACED".to_string());
+            }
+
+            // 登记后再开始监视：启动后续 Agent 期间先退出的 Agent 也能被发现
+            for exit_watch in exit_watches {
+                spawn_agent_exit_watcher(app.clone(), instance_id.clone(), exit_watch);
             }
 
             info!(
